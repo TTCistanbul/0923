@@ -218,7 +218,9 @@
 <div id="viewAdmin" class="admin" hidden>
   <div class="gate" id="gate">
     <h2>報到後台</h2>
-    <input id="pw" type="password" placeholder="密碼">
+    <input id="em" type="email" placeholder="Email（Firebase 帳號）" autocomplete="username">
+    <input id="pw" type="password" placeholder="密碼" autocomplete="current-password" style="margin-top:8px">
+    <p class="hint" id="pwMsg" style="text-align:center;margin-top:8px"></p>
     <button class="btn" style="margin-top:12px" type="button" id="pwBtn">進入</button>
   </div>
 
@@ -370,7 +372,9 @@
 
 /* ---------- 基本 ---------- */
 var DEF_DB="https://project-6961535532325995238-default-rtdb.europe-west1.firebasedatabase.app";
-var DEF_EVENT="istanbul-2026-09-23", PW="taitra2026";
+var DEF_EVENT="istanbul-2026-09-23";
+// 後台與雲端讀寫改用 Firebase 帳號登入（跟 attendance.html 同一組帳號），不再把密碼寫在網頁原始碼裡
+var API_KEY="AIzaSyD6xHVWGzri9i84d_Rt02iIb8J7v95Y4BE", LS_AUTH="ck2Auth";
 var DEF_BASE="https://ttcistanbul.github.io/0923/checkin.html";
 var DEF_QR="https://ttcistanbul.github.io/0923/qr/";
 var LS_CFG="ck2Cfg", LS_G="ck2Guests", LS_P="ck2Pending";
@@ -398,8 +402,32 @@ function pendSet(o){try{localStorage.setItem(LS_P,JSON.stringify(o));}catch(e){}
 
 var guests={};
 
+/* ---------- 登入（Firebase Authentication，REST） ---------- */
+function authGet(){try{return JSON.parse(localStorage.getItem(LS_AUTH)||"null");}catch(e){return null;}}
+function authSet(a){if(a)localStorage.setItem(LS_AUTH,JSON.stringify(a));else localStorage.removeItem(LS_AUTH);}
+function signIn(email,pw){
+  return fetch("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key="+encodeURIComponent(API_KEY),
+    {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email:email,password:pw,returnSecureToken:true})})
+    .then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error((j.error&&j.error.message)||"LOGIN_FAILED");return j;});})
+    .then(function(j){authSet({email:j.email,idToken:j.idToken,refreshToken:j.refreshToken,exp:Date.now()+(+j.expiresIn||3600)*1000-60000});return j;});
+}
+// 登入憑證一小時到期，到期前自動換新；沒登入就回傳空字串（只能用本機模式）
+function getToken(){
+  var a=authGet(); if(!a) return Promise.resolve("");
+  if(a.exp>Date.now()) return Promise.resolve(a.idToken);
+  return fetch("https://securetoken.googleapis.com/v1/token?key="+encodeURIComponent(API_KEY),
+    {method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"grant_type=refresh_token&refresh_token="+encodeURIComponent(a.refreshToken)})
+    .then(function(r){return r.json();})
+    .then(function(j){if(!j.id_token){authSet(null);return "";}
+      authSet({email:a.email,idToken:j.id_token,refreshToken:j.refresh_token,exp:Date.now()+(+j.expires_in||3600)*1000-60000});return j.id_token;})
+    ["catch"](function(){return "";});
+}
+function dbFetch(url,opt){
+  return getToken().then(function(t){return fetch(t?url+(url.indexOf("?")>=0?"&":"?")+"auth="+encodeURIComponent(t):url,opt);});
+}
+
 function pull(){
-  return fetch(gpath()+".json").then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json();})
+  return dbFetch(gpath()+".json").then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json();})
     .then(function(j){
       var cloud=j||{},cache=cacheGet();
       guests={};
@@ -423,7 +451,7 @@ function pull(){
 }
 
 function push(code,ts){
-  return fetch(gpath()+"/"+encodeURIComponent(code)+"/checkedAt.json",
+  return dbFetch(gpath()+"/"+encodeURIComponent(code)+"/checkedAt.json",
     {method:"PUT",body:JSON.stringify(ts)}).then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);});
 }
 
@@ -436,7 +464,7 @@ function slim(obj){
   return out;
 }
 function putAll(obj){
-  return fetch(gpath()+".json",{method:"PUT",body:JSON.stringify(slim(obj))})
+  return dbFetch(gpath()+".json",{method:"PUT",body:JSON.stringify(slim(obj))})
     .then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);});
 }
 
@@ -500,7 +528,7 @@ function showTicket(code){
     drawQR($("#ticketQR"),ticketUrl(code),600)["catch"](function(){
       $("#ticketQR").outerHTML='<p class="hint" style="text-align:center">Kod: <b>'+esc(code)+"</b></p>";});
   }
-  fetch(gpath()+"/"+encodeURIComponent(code)+".json")
+  dbFetch(gpath()+"/"+encodeURIComponent(code)+".json")
     .then(function(r){return r.ok?r.json():null;})
     .then(function(g){paint(g||cacheGet()[code]||null);})
     ["catch"](function(){paint(cacheGet()[code]||null);});
@@ -744,7 +772,7 @@ function renderList(){
     b.onclick=function(){
       if(g.checkedAt){ if(!confirm("取消「"+g.name+"」的報到紀錄？"))return;
         g.checkedAt=null;cacheSet(guests);
-        fetch(gpath()+"/"+encodeURIComponent(k)+"/checkedAt.json",{method:"DELETE"})["catch"](function(){});
+        dbFetch(gpath()+"/"+encodeURIComponent(k)+"/checkedAt.json",{method:"DELETE"})["catch"](function(){});
         renderList();
       } else checkIn(k).then(renderList);
     };
@@ -863,9 +891,17 @@ function init(){
   snap();
   $$(".lang button").forEach(function(b){b.onclick=function(){setLang(b.getAttribute("data-lang"));};});
 
+  function openAdmin(){$("#gate").hidden=true;$("#adminBody").hidden=false;refresh();buildSnips();}
   $("#pwBtn").onclick=function(){
-    if($("#pw").value===PW){$("#gate").hidden=true;$("#adminBody").hidden=false;refresh();buildSnips();}
-    else{$("#pw").value="";$("#pw").placeholder="密碼不對";}};
+    var em=$("#em").value.trim(),pw=$("#pw").value;
+    if(!em||!pw){$("#pwMsg").textContent="請輸入 Email 和密碼";return;}
+    $("#pwBtn").disabled=true;$("#pwMsg").textContent="登入中…";
+    signIn(em,pw).then(function(){$("#pw").value="";$("#pwMsg").textContent="";openAdmin();})
+      ["catch"](function(e){var m=e.message||"";$("#pw").value="";
+        $("#pwMsg").textContent=/INVALID_LOGIN_CREDENTIALS|INVALID_PASSWORD|EMAIL_NOT_FOUND/.test(m)?"Email 或密碼不正確":"登入失敗："+m;})
+      .then(function(){$("#pwBtn").disabled=false;});};
+  // 這台裝置之前登入過（憑證還能換新）就直接進後台
+  if(authGet()) getToken().then(function(t){if(t&&!$("#viewAdmin").hidden)openAdmin();});
   $("#pw").addEventListener("keydown",function(e){if(e.key==="Enter")$("#pwBtn").click();});
 
   $$(".tabs button").forEach(function(b){b.onclick=function(){
@@ -904,8 +940,8 @@ function init(){
   $("#cfgTest").onclick=function(){
     msg("","測試中…");
     var p=gpath()+"/__probe.json";
-    fetch(p,{method:"PUT",body:JSON.stringify({ts:Date.now()})})
-      .then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return fetch(p,{method:"DELETE"});})
+    dbFetch(p,{method:"PUT",body:JSON.stringify({ts:Date.now()})})
+      .then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return dbFetch(p,{method:"DELETE"});})
       .then(function(){msg("good","連線正常，可以寫入。");})
       ["catch"](function(e){msg("bad","寫不進去（"+e.message+"）。多半是 Firebase 規則沒開 stageTool 底下的寫入權限。目前會用本機模式運作。");});};
   $("#wipeBtn").onclick=function(){
@@ -913,7 +949,7 @@ function init(){
     if(!confirm("共 "+Object.keys(guests).length+" 筆，雲端和本機都會刪掉，無法復原。"))return;
     if(prompt("最後確認：輸入 DELETE")!=="DELETE")return;
     guests={};cacheSet(guests);pendSet({});
-    fetch(gpath()+".json",{method:"DELETE"})["catch"](function(){}).then(refresh,refresh);};
+    dbFetch(gpath()+".json",{method:"DELETE"})["catch"](function(){}).then(refresh,refresh);};
 
   $("#camBtn").onclick=startCam;
   $$("#scanLang button").forEach(function(b){b.onclick=function(){
